@@ -1,0 +1,230 @@
+---
+title: "Single-Cell RNA-seq Analysis of 10x Genomics PBMC 3k Dataset (Seurat)"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+    fig_width: 8
+    fig_height: 5
+---
+
+> **Self-Directed Learning Exercise**  
+> This notebook is an independent, self-directed reproduction of the standard single-cell RNA-seq (scRNA-seq) preprocessing, clustering, and cell-type annotation workflow on the public 10x Genomics **PBMC 3k** dataset (~2,700 peripheral blood mononuclear cells).  
+> Adapted from the official [Satija Lab Seurat PBMC 3k Guided Clustering Tutorial](https://satijalab.org/seurat/articles/pbmc3k_tutorial) for educational and portfolio practice—not original research.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.path = "figures/",
+  dpi = 120
+)
+```
+
+## 1. Setup & Data Loading
+
+Load required R packages and download the public 10x Genomics PBMC 3k filtered count matrix if it is not already cached locally in `data/`.
+
+```{r load-packages}
+library(Seurat)
+library(dplyr)
+library(ggplot2)
+library(patchwork)
+
+dir.create("results", showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r load-data}
+data_dir <- "data/filtered_gene_bc_matrices/hg19"
+
+if (!dir.exists(data_dir)) {
+  dir.create("data", showWarnings = FALSE, recursive = TRUE)
+  tar_path <- "data/pbmc3k_filtered_gene_bc_matrices.tar.gz"
+  download.file(
+    url = "https://cf.10xgenomics.com/samples/cell/pbmc3k/pbmc3k_filtered_gene_bc_matrices.tar.gz",
+    destfile = tar_path,
+    mode = "wb" # binary mode prevents archive corruption on Windows
+  )
+  untar(tar_path, exdir = "data")
+}
+
+pbmc.data <- Read10X(data.dir = data_dir)
+pbmc <- CreateSeuratObject(
+  counts = pbmc.data,
+  project = "pbmc3k",
+  min.cells = 3,
+  min.features = 200
+)
+
+pbmc
+```
+
+## 2. Quality Control & Filtering
+
+Calculate mitochondrial transcript percentage (`^MT-` prefix for human genes), inspect QC distributions, and filter out:
+
+- Low-quality cells / empty droplets (`nFeature_RNA <= 200`)
+- Potential doublets (`nFeature_RNA >= 2500`)
+- Stressed / dying cells (`percent.mt >= 5%`)
+
+```{r qc-metrics}
+pbmc[["percent.mt"]] <- PercentageFeatureSet(pbmc, pattern = "^MT-")
+summary(pbmc@meta.data[, c("nCount_RNA", "nFeature_RNA", "percent.mt")])
+```
+
+```{r qc-plots, fig.width=10, fig.height=4.5}
+VlnPlot(pbmc, features = c("nFeature_RNA", "nCount_RNA", "percent.mt"), ncol = 3)
+
+plot1 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "percent.mt")
+plot2 <- FeatureScatter(pbmc, feature1 = "nCount_RNA", feature2 = "nFeature_RNA")
+plot1 + plot2
+```
+
+```{r qc-filter}
+n_before <- ncol(pbmc)
+pbmc <- subset(pbmc, subset = nFeature_RNA > 200 & nFeature_RNA < 2500 & percent.mt < 5)
+cat(sprintf("Cells retained: %d / %d (%.1f%%)\n", ncol(pbmc), n_before, 100 * ncol(pbmc) / n_before))
+```
+
+## 3. Normalization, Feature Selection & Scaling
+
+1. Log-normalize counts per cell (`LogNormalize`, scale factor `10,000`).
+2. Identify the top 2,000 highly variable genes via variance-stabilizing transformation (`vst`).
+3. Center and scale expression values across all genes prior to PCA and heatmap visualization.
+
+```{r normalize-hvg-scale, fig.width=9, fig.height=4.5}
+pbmc <- NormalizeData(pbmc, normalization.method = "LogNormalize", scale.factor = 10000)
+pbmc <- FindVariableFeatures(pbmc, selection.method = "vst", nfeatures = 2000)
+
+top10 <- head(VariableFeatures(pbmc), 10)
+var_plot <- VariableFeaturePlot(pbmc)
+LabelPoints(plot = var_plot, points = top10, repel = TRUE)
+
+all.genes <- rownames(pbmc)
+pbmc <- ScaleData(pbmc, features = all.genes)
+```
+
+## 4. Dimensionality Reduction (PCA)
+
+Run linear dimensionality reduction on the 2,000 variable features and inspect the elbow plot to choose the number of principal components for graph-based clustering.
+
+```{r pca, fig.width=9, fig.height=4.5}
+pbmc <- RunPCA(pbmc, features = VariableFeatures(object = pbmc), verbose = FALSE)
+print(pbmc[["pca"]], dims = 1:5, nfeatures = 5)
+
+DimPlot(pbmc, reduction = "pca") + NoLegend()
+ElbowPlot(pbmc, ndims = 30)
+```
+
+## 5. Graph-Based Clustering & UMAP
+
+Build a shared nearest-neighbor (SNN) graph using the first 10 PCs, partition cells using Louvain clustering (`resolution = 0.5`), and compute a 2D UMAP embedding.
+
+```{r cluster-umap, fig.width=7, fig.height=5}
+pbmc <- FindNeighbors(pbmc, dims = 1:10)
+pbmc <- FindClusters(pbmc, resolution = 0.5, random.seed = 0)
+pbmc <- RunUMAP(pbmc, dims = 1:10, seed.use = 42)
+
+DimPlot(pbmc, reduction = "umap", label = TRUE) +
+  ggtitle("PBMC 3k — Unsupervised Seurat Clusters")
+```
+
+## 6. Marker Gene Discovery & Cell-Type Annotation
+
+Identify positive cluster markers using the Wilcoxon rank-sum test, inspect canonical immune cell markers across clusters, and assign biological labels.
+
+| Canonical Markers | Cell Type |
+| :--- | :--- |
+| `IL7R`, `CCR7` | Naive CD4+ T |
+| `CD14`, `LYZ` | CD14+ Mono |
+| `IL7R`, `S100A4` | Memory CD4+ T |
+| `MS4A1` | B |
+| `CD8A` | CD8+ T |
+| `FCGR3A`, `MS4A7` | FCGR3A+ Mono |
+| `GNLY`, `NKG7` | NK |
+| `FCER1A`, `CST3` | DC |
+| `PPBP` | Platelet |
+
+```{r find-markers}
+pbmc.markers <- FindAllMarkers(
+  pbmc,
+  only.pos = TRUE,
+  min.pct = 0.25,
+  logfc.threshold = 0.25
+)
+
+top5_markers <- pbmc.markers |>
+  group_by(cluster) |>
+  slice_max(n = 5, order_by = avg_log2FC)
+
+print(top5_markers, n = 45)
+```
+
+```{r canonical-marker-plots, fig.width=11, fig.height=8}
+canonical_markers <- c(
+  "IL7R", "CCR7", "S100A4", "CD14", "LYZ", "MS4A1",
+  "CD8A", "FCGR3A", "MS4A7", "GNLY", "NKG7", "FCER1A", "CST3", "PPBP"
+)
+
+DotPlot(pbmc, features = canonical_markers) +
+  RotatedAxis() +
+  ggtitle("Canonical PBMC Marker Expression Across Clusters")
+
+FeaturePlot(
+  pbmc,
+  features = c("MS4A1", "GNLY", "CD3E", "CD14", "FCER1A", "FCGR3A", "LYZ", "PPBP", "CD8A"),
+  ncol = 3
+)
+```
+
+```{r annotate-clusters, fig.width=8, fig.height=5.5}
+# Z-scored canonical marker check so cluster labels remain robust across R/Seurat versions.
+# Always verify these suggested assignments against the DotPlot and top5_markers table above.
+marker_list <- list(
+  "Naive CD4+ T"  = c("IL7R", "CCR7"),
+  "CD14+ Mono"    = c("CD14", "LYZ"),
+  "Memory CD4+ T" = c("IL7R", "S100A4"),
+  "B"             = c("MS4A1"),
+  "CD8+ T"        = c("CD8A"),
+  "FCGR3A+ Mono"  = c("FCGR3A", "MS4A7"),
+  "NK"            = c("GNLY", "NKG7"),
+  "DC"            = c("FCER1A", "CST3"),
+  "Platelet"      = c("PPBP")
+)
+
+expr_df <- FetchData(pbmc, vars = c("seurat_clusters", unique(unlist(marker_list))))
+cluster_means <- expr_df |>
+  group_by(seurat_clusters) |>
+  summarise(across(everything(), mean), .groups = "drop")
+
+cluster_ids <- as.character(cluster_means$seurat_clusters)
+mat <- as.matrix(cluster_means[, -1])
+rownames(mat) <- cluster_ids
+mat_z <- scale(mat)
+
+suggested_ids <- sapply(cluster_ids, function(cl) {
+  scores <- sapply(marker_list, function(genes) mean(mat_z[cl, genes], na.rm = TRUE))
+  names(which.max(scores))
+})
+
+cat("Suggested cluster-to-cell-type mapping (verify against DotPlot):\n")
+print(suggested_ids)
+
+# Apply annotations (edit manually if you prefer custom cluster labels)
+names(suggested_ids) <- levels(pbmc)
+pbmc <- RenameIdents(pbmc, suggested_ids)
+pbmc$cell_type <- Idents(pbmc)
+
+DimPlot(pbmc, reduction = "umap", label = TRUE, pt.size = 0.5) +
+  NoLegend() +
+  ggtitle("PBMC 3k — Annotated Cell Types (Seurat | Self-Directed Exercise)")
+```
+
+## 7. Save Processed Object & Session Provenance
+
+```{r save-and-session}
+saveRDS(pbmc, file = "results/pbmc3k_seurat_annotated.rds")
+cat("Saved processed Seurat object to: results/pbmc3k_seurat_annotated.rds\n")
+sessionInfo()
+```

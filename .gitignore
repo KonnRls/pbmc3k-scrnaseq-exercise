@@ -1,0 +1,21 @@
+# Raw/processed single-cell data (keep GitHub repo lightweight)
+data/
+results/
+*/data/
+*/results/
+*.h5ad
+*.rds
+*.RData
+*.tar.gz
+*.mtx
+
+# Python & Jupyter artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.ipynb_checkpoints/
+
+# R & OS artifacts
+.Rproj.user/
+.Rhistory
+.DS_Store
